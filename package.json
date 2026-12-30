@@ -1,0 +1,27 @@
+{
+  "name": "mimir-a02-evidence-mcp",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Private, OAuth 2.1 authenticated, read-only Evidence-Only Streamable HTTP MCP Server for ASG-A02 (Alden) under Charter v3.1 (APR-017 / CON-006).",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc --noEmit",
+    "test:security": "node --test tests/security.test.mjs"
+  },
+  "dependencies": {
+    "@cloudflare/workers-oauth-provider": "0.0.5",
+    "@modelcontextprotocol/sdk": "1.12.1",
+    "agents": "0.0.95",
+    "zod": "3.24.4"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "4.20250520.0",
+    "typescript": "5.8.3",
+    "wrangler": "4.16.1"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

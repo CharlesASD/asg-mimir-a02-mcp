@@ -1,0 +1,29 @@
+name = "mimir-a02-evidence-mcp"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+compatibility_flags = ["nodejs_compat"]
+
+# Free-tier Workers KV namespaces (create via Cloudflare Dashboard or wrangler kv namespace create)
+[[kv_namespaces]]
+binding = "OAUTH_KV"
+id = b6c9d25b71d946eeba150676d423b646
+
+[[kv_namespaces]]
+binding = "AUDIT_KV"
+id = 82de993d7163465a88ef8f7675d4e77b
+
+[vars]
+ALLOWED_USER_EMAIL = "charles@alpineshiftgroup.com"
+ALLOWED_WORKSPACE_DOMAIN = "alpineshiftgroup.com"
+AUTHORIZED_RECIPIENT = "ASG-A02"
+CONSUMER_ID = "CON-006"
+DAILY_RATE_LIMIT = "50"
+ALLOWED_ORIGINS = "https://chatgpt.com,https://chat.openai.com"
+
+# Required Cloudflare Worker Secrets (set via `wrangler secret put` — NEVER commit values):
+#   GOOGLE_OAUTH_CLIENT_ID
+#   GOOGLE_OAUTH_CLIENT_SECRET
+#   GCP_SA_CLIENT_EMAIL
+#   GCP_SA_PRIVATE_KEY
+#   EVIDENCE_HOLDING_FOLDER_ID
+#   CHAT_WEBHOOK_URL (optional)
