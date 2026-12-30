@@ -6,11 +6,11 @@ compatibility_flags = ["nodejs_compat"]
 # Free-tier Workers KV namespaces (create via Cloudflare Dashboard or wrangler kv namespace create)
 [[kv_namespaces]]
 binding = "OAUTH_KV"
-id =b6c9d25b71d946eeba150676d423b646
+id ="b6c9d25b71d946eeba150676d423b646"
 
 [[kv_namespaces]]
 binding = "AUDIT_KV"
-id =82de993d7163465a88ef8f7675d4e77b
+id ="82de993d7163465a88ef8f7675d4e77b"
 
 [vars]
 ALLOWED_USER_EMAIL = "charles@alpineshiftgroup.com"
