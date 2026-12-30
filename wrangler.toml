@@ -18,6 +18,7 @@ ALLOWED_WORKSPACE_DOMAIN = "alpineshiftgroup.com"
 AUTHORIZED_RECIPIENT = "ASG-A02"
 CONSUMER_ID = "CON-006"
 DAILY_RATE_LIMIT = "50"
+MAX_EVIDENCE_BYTES = "1048576"
 ALLOWED_ORIGINS = "https://chatgpt.com,https://chat.openai.com"
 
 # Required Cloudflare Worker Secrets (set via `wrangler secret put` — NEVER commit values):
