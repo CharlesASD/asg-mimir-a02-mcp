@@ -1,4 +1,4 @@
-name = "mimir-a02-evidence-mcp"
+name = "asg-mimir-a02-mcp"
 main = "src/index.ts"
 compatibility_date = "2026-12-01"
 compatibility_flags = ["nodejs_compat"]
