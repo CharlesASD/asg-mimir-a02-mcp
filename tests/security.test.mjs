@@ -112,3 +112,31 @@ test("10. Emergency revocation kill switch, daily rate limit (50/day), and KV au
   assert.equal(stored.outcome, "DENIED");
   assert.equal(stored.reason, "CLASSIFICATION_BLOCKED");
 });
+
+test("11. Configurable evidence size limit (1 MB default and custom MAX_EVIDENCE_BYTES) blocks oversized packets", () => {
+  // Default 1 MB (1048576 bytes) when unset, empty, non-numeric, or <= 0
+  assert.equal(policy.DEFAULT_MAX_EVIDENCE_BYTES, 1048576);
+  assert.equal(policy.resolveMaxEvidenceBytes(undefined), 1048576);
+  assert.equal(policy.resolveMaxEvidenceBytes(""), 1048576);
+  assert.equal(policy.resolveMaxEvidenceBytes("not-a-number"), 1048576);
+  assert.equal(policy.resolveMaxEvidenceBytes("0"), 1048576);
+  assert.equal(policy.resolveMaxEvidenceBytes("-500"), 1048576);
+
+  // Custom configured value overrides default
+  assert.equal(policy.resolveMaxEvidenceBytes("524288"), 524288);
+  assert.equal(policy.resolveMaxEvidenceBytes("2097152"), 2097152);
+
+  // Exact boundary allowed; 1 byte over blocked with EVIDENCE_TOO_LARGE
+  const validBytes = new TextEncoder().encode(validPacketText).byteLength;
+  assert.equal(policy.validateEvidenceSize(validBytes, 1048576).allowed, true);
+  assert.equal(policy.validateEvidenceSize(1048576, 1048576).allowed, true);
+  assert.equal(policy.validateEvidenceSize(1048577, 1048576).code, "EVIDENCE_TOO_LARGE");
+
+  // Multi-byte UTF-8 accounting enforced against custom limit
+  const multiBytePayload = "€".repeat(200); // 3 bytes per char = 600 bytes
+  const multiByteLen = new TextEncoder().encode(multiBytePayload).byteLength;
+  assert.equal(multiByteLen, 600);
+  assert.equal(policy.validateEvidenceSize(multiByteLen, 500).code, "EVIDENCE_TOO_LARGE");
+  assert.equal(policy.validateEvidenceSize(multiByteLen, 600).allowed, true);
+});
+
