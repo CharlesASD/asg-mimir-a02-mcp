@@ -49,6 +49,7 @@ export interface Env {
   AUTHORIZED_RECIPIENT: string;
   CONSUMER_ID: string;
   DAILY_RATE_LIMIT: string;
+  MAX_EVIDENCE_BYTES?: string;
   ALLOWED_ORIGINS: string;
   GOOGLE_OAUTH_CLIENT_ID: string;
   GOOGLE_OAUTH_CLIENT_SECRET: string;

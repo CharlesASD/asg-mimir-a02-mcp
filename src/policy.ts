@@ -5,6 +5,44 @@ export const SAFE_FILENAME_REGEX = /^[A-Za-z0-9._-]{3,140}$/;
 export const EVIDENCE_ID_REGEX = /^EVD-\d{4}-\d{4}$/;
 export const VERSION_REGEX = /^v\d+\.\d+$/;
 export const EMERGENCY_KILL_KEY = "EMERGENCY_REVOKED";
+export const DEFAULT_MAX_EVIDENCE_BYTES = 1048576; // 1 MB default
+
+/**
+ * Resolves the configured MAX_EVIDENCE_BYTES limit, falling back to 1 MB (1048576 bytes).
+ */
+export function resolveMaxEvidenceBytes(raw?: string): number {
+  if (!raw) return DEFAULT_MAX_EVIDENCE_BYTES;
+  const parsed = Number.parseInt(raw.trim(), 10);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return DEFAULT_MAX_EVIDENCE_BYTES;
+  }
+  return parsed;
+}
+
+/**
+ * Validates that an evidence packet's UTF-8 byte length does not exceed the configured ceiling.
+ */
+export function validateEvidenceSize(byteLength: number, maxBytes: number): ValidationResult {
+  if (!Number.isFinite(byteLength) || byteLength < 0) {
+    return {
+      allowed: false,
+      code: "INVALID_SIZE",
+      reason: "Invalid evidence byte length.",
+    };
+  }
+  if (byteLength > maxBytes) {
+    return {
+      allowed: false,
+      code: "EVIDENCE_TOO_LARGE",
+      reason: `Evidence size (${byteLength} bytes) exceeds configured limit (${maxBytes} bytes).`,
+    };
+  }
+  return {
+    allowed: true,
+    code: "OK",
+    reason: "Evidence size within configured limit.",
+  };
+}
 
 export interface PolicyContext {
   allowedOwnerEmail: string;

@@ -1,9 +1,22 @@
+import { resolveMaxEvidenceBytes, validateEvidenceSize } from "./policy";
 import type { Env, EvidenceManifest } from "./types";
 
 const MANIFEST_FILENAME = "A02_Evidence_Manifest.json";
 const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
 const DRIVE_API_BASE = "https://www.googleapis.com/drive/v3/files";
 const READONLY_SCOPE = "https://www.googleapis.com/auth/drive.readonly";
+
+export class EvidenceTooLargeError extends Error {
+  readonly byteLength: number;
+  readonly maxBytes: number;
+
+  constructor(byteLength: number, maxBytes: number) {
+    super(`Evidence size (${byteLength} bytes) exceeds configured limit (${maxBytes} bytes).`);
+    this.name = "EvidenceTooLargeError";
+    this.byteLength = byteLength;
+    this.maxBytes = maxBytes;
+  }
+}
 
 function base64UrlEncode(input: Uint8Array | string): string {
   const bytes = typeof input === "string" ? new TextEncoder().encode(input) : input;
@@ -79,21 +92,28 @@ async function findSingleHoldingFileId(
   token: string,
   holdingFolderId: string,
   exactFileName: string
-): Promise<{ id: string; mimeType: string }> {
+): Promise<{ id: string; mimeType: string; sizeBytes?: number }> {
   const escaped = exactFileName.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
   const q = `'${holdingFolderId}' in parents and name = '${escaped}' and trashed = false`;
-  const url = `${DRIVE_API_BASE}?q=${encodeURIComponent(q)}&fields=files(id,name,mimeType)&pageSize=2&supportsAllDrives=true&includeItemsFromAllDrives=true`;
+  const url = `${DRIVE_API_BASE}?q=${encodeURIComponent(q)}&fields=files(id,name,mimeType,size)&pageSize=2&supportsAllDrives=true&includeItemsFromAllDrives=true`;
 
   const resp = await fetch(url, {
     headers: { Authorization: `Bearer ${token}` },
   });
   if (!resp.ok) throw new Error(`Drive lookup failed (${resp.status}).`);
-  const data = (await resp.json()) as { files?: Array<{ id: string; name: string; mimeType: string }> };
+  const data = (await resp.json()) as {
+    files?: Array<{ id: string; name: string; mimeType: string; size?: string }>;
+  };
   const files = data.files || [];
   if (files.length !== 1) {
     throw new Error("Expected exactly one matching file in evidence holding folder.");
   }
-  return { id: files[0].id, mimeType: files[0].mimeType };
+  const parsedSize = files[0].size !== undefined ? Number.parseInt(files[0].size, 10) : undefined;
+  return {
+    id: files[0].id,
+    mimeType: files[0].mimeType,
+    sizeBytes: parsedSize !== undefined && Number.isFinite(parsedSize) ? parsedSize : undefined,
+  };
 }
 
 async function downloadHoldingFileText(token: string, fileId: string): Promise<string> {
@@ -120,8 +140,22 @@ export async function fetchEvidencePacketContent(
   env: Env,
   exactFileName: string
 ): Promise<{ mimeType: string; contentText: string }> {
+  const maxBytes = resolveMaxEvidenceBytes(env.MAX_EVIDENCE_BYTES);
   const token = await getServiceAccountAccessToken(env);
   const file = await findSingleHoldingFileId(token, env.EVIDENCE_HOLDING_FOLDER_ID, exactFileName);
+
+  // Pre-download guard using Drive metadata size
+  if (file.sizeBytes !== undefined && !validateEvidenceSize(file.sizeBytes, maxBytes).allowed) {
+    throw new EvidenceTooLargeError(file.sizeBytes, maxBytes);
+  }
+
   const contentText = await downloadHoldingFileText(token, file.id);
+
+  // Post-download guard using exact UTF-8 byte length
+  const actualBytes = new TextEncoder().encode(contentText).byteLength;
+  if (!validateEvidenceSize(actualBytes, maxBytes).allowed) {
+    throw new EvidenceTooLargeError(actualBytes, maxBytes);
+  }
+
   return { mimeType: file.mimeType, contentText };
 }

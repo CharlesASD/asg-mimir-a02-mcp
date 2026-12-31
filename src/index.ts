@@ -4,7 +4,11 @@ import {
   isEmergencyRevoked,
   recordAuditEvent,
 } from "./audit";
-import { fetchEvidenceManifest, fetchEvidencePacketContent } from "./drive";
+import {
+  EvidenceTooLargeError,
+  fetchEvidenceManifest,
+  fetchEvidencePacketContent,
+} from "./drive";
 import { googleAuthHandler } from "./google-auth";
 import {
   EVIDENCE_ID_REGEX,
@@ -227,8 +231,36 @@ async function runEvidenceTool(
     return toolResult({ error: "EVIDENCE_NOT_AVAILABLE", message: "Requested evidence is not approved, version-mismatched, or expired." }, true);
   }
 
-  // 5. Fetch exact file & verify SHA-256 checksum before release
-  const { mimeType, contentText } = await fetchEvidencePacketContent(env, rawMatch.file_name);
+  // 5. Fetch exact file (enforcing MAX_EVIDENCE_BYTES) & verify SHA-256 checksum before release
+  let mimeType: string;
+  let contentText: string;
+  try {
+    const fetched = await fetchEvidencePacketContent(env, rawMatch.file_name);
+    mimeType = fetched.mimeType;
+    contentText = fetched.contentText;
+  } catch (err) {
+    if (err instanceof EvidenceTooLargeError) {
+      await recordAuditEvent(env, {
+        timestamp_utc: nowIso,
+        consumer_id: env.CONSUMER_ID,
+        recipient: env.AUTHORIZED_RECIPIENT,
+        actor_email: props.email,
+        action: "DENIED",
+        evidence_id: evidenceId,
+        version: rawMatch.version,
+        outcome: "DENIED",
+        reason: `EVIDENCE_TOO_LARGE (${err.byteLength} > ${err.maxBytes} bytes)`,
+      });
+      return toolResult(
+        {
+          error: "EVIDENCE_TOO_LARGE",
+          message: "Requested evidence exceeds the configured maximum size limit; release blocked.",
+        },
+        true
+      );
+    }
+    throw err;
+  }
   const hashOk = await verifyContentSha256(contentText, rawMatch.sha256);
   if (!hashOk) {
     await recordAuditEvent(env, {
