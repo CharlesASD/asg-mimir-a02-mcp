@@ -5,46 +5,73 @@ import {
   recordAuditEvent,
 } from "./audit";
 import {
-  EvidenceTooLargeError,
-  fetchEvidenceManifest,
-  fetchEvidencePacketContent,
+  BoundaryViolationError,
+  FileTooLargeError,
+  readAuthorizedFile,
+  searchPermittedDrives,
+  submitFileToIntake,
 } from "./drive";
 import { googleAuthHandler } from "./google-auth";
-import {
-  EVIDENCE_ID_REGEX,
-  VERSION_REGEX,
-  validateActorIdentity,
-  validateEvidenceItem,
-  verifyContentSha256,
-} from "./policy";
+import { validateActorIdentity, validateSubmitFileName } from "./policy";
 import type { AuthProps, Env } from "./types";
 
-const TOOL_DEFINITION = {
-  name: "mimir_get_approved_evidence",
-  description:
-    "Read-only retrieval of specifically approved, unexpired evidence packets released by Mimir Snowflake for ASG-A02.",
-  inputSchema: {
-    type: "object",
-    required: ["action"],
-    properties: {
-      action: { type: "string", enum: ["list_available", "get_by_id"] },
-      evidence_id: { type: "string", pattern: "^EVD-\\d{4}-\\d{4}$" },
-      expected_version: { type: "string", pattern: "^v\\d+\\.\\d+$" },
-      classification_filter: {
-        type: "string",
-        enum: ["ALL", "Public", "Internal", "Confidential"],
-        default: "ALL",
+const TOOLS = [
+  {
+    name: "mimir_search_files",
+    description:
+      "Search across Alpine Shift Group's 7 permitted Operational & Brand Shared Drives (ABT, LFG, ASD, BB, KB, TECH, AI) by keyword, topic, or brand. Executive Vaults are excluded.",
+    inputSchema: {
+      type: "object",
+      required: ["query"],
+      properties: {
+        query: { type: "string", minLength: 1, maxLength: 200 },
+        brand: {
+          type: "string",
+          enum: ["ALL", "ABT", "LFG", "ASD", "BB", "KB", "TECH", "AI"],
+          default: "ALL",
+        },
+        max_results: { type: "integer", minimum: 1, maximum: 30, default: 15 },
       },
+      additionalProperties: false,
     },
-    additionalProperties: false,
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
-  annotations: {
-    readOnlyHint: true,
-    destructiveHint: false,
-    idempotentHint: true,
-    openWorldHint: false,
+  {
+    name: "mimir_read_file",
+    description:
+      "Read an authorized Google Doc, Sheet, Markdown, CSV, or text file by Drive file_id with automatic export and deterministic chunking for large documents.",
+    inputSchema: {
+      type: "object",
+      required: ["file_id"],
+      properties: {
+        file_id: { type: "string", minLength: 5, maxLength: 120 },
+        chunk_index: { type: "integer", minimum: 0, default: 0 },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
-};
+  {
+    name: "mimir_submit_file",
+    description:
+      "Create a new report or deliverable exclusively in Mimir's designated Staging/Intake folder so Mimir can classify, name, log, and file it. Create-only (cannot overwrite or delete).",
+    inputSchema: {
+      type: "object",
+      required: ["file_name", "content", "brand"],
+      properties: {
+        file_name: { type: "string", minLength: 3, maxLength: 140 },
+        content: { type: "string", minLength: 1 },
+        brand: {
+          type: "string",
+          enum: ["ASG", "ABT", "LFG", "ASD", "BB"],
+        },
+        notes: { type: "string", maxLength: 500 },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  },
+];
 
 function isAllowedOrigin(request: Request, env: Env): boolean {
   const origin = request.headers.get("Origin");
@@ -77,26 +104,13 @@ function toolResult(payload: unknown, isError = false) {
   };
 }
 
-async function runEvidenceTool(
+async function runTool(
+  name: string,
   args: Record<string, unknown>,
   env: Env,
   props: AuthProps
 ) {
   const nowIso = new Date().toISOString();
-  const action = String(args.action || "");
-  const evidenceId = args.evidence_id ? String(args.evidence_id) : undefined;
-  const expectedVersion = args.expected_version ? String(args.expected_version) : undefined;
-  const classificationFilter = String(args.classification_filter || "ALL");
-
-  if (action !== "list_available" && action !== "get_by_id") {
-    return toolResult({ error: "INVALID_ACTION", message: "action must be list_available or get_by_id." }, true);
-  }
-  if (evidenceId && !EVIDENCE_ID_REGEX.test(evidenceId)) {
-    return toolResult({ error: "INVALID_EVIDENCE_ID", message: "Malformed evidence_id." }, true);
-  }
-  if (expectedVersion && !VERSION_REGEX.test(expectedVersion)) {
-    return toolResult({ error: "INVALID_VERSION", message: "Malformed expected_version." }, true);
-  }
 
   // 1. Emergency revocation kill switch
   if (await isEmergencyRevoked(env)) {
@@ -106,13 +120,12 @@ async function runEvidenceTool(
       recipient: env.AUTHORIZED_RECIPIENT,
       actor_email: props.email || "unknown",
       action: "EMERGENCY_REVOKED",
-      evidence_id: evidenceId || "ALL",
-      version: expectedVersion || "N/A",
+      target: name,
       outcome: "BLOCKED",
       reason: "Emergency revocation switch is active in AUDIT_KV.",
     });
     return toolResult(
-      { error: "EMERGENCY_REVOKED", message: "Evidence access has been suspended by Alpine Shift Group executive control." },
+      { error: "EMERGENCY_REVOKED", message: "Mimir MCP access is suspended by executive control." },
       true
     );
   }
@@ -126,15 +139,14 @@ async function runEvidenceTool(
       recipient: env.AUTHORIZED_RECIPIENT,
       actor_email: props.email || "unknown",
       action: "DENIED",
-      evidence_id: evidenceId || "ALL",
-      version: expectedVersion || "N/A",
+      target: name,
       outcome: "DENIED",
       reason: idCheck.code,
     });
     return toolResult({ error: idCheck.code }, true);
   }
 
-  // 3. Daily rate limit (APR-017)
+  // 3. Daily rate limit
   const rate = await checkAndIncrementDailyRateLimit(env);
   if (!rate.allowed) {
     await recordAuditEvent(env, {
@@ -143,168 +155,125 @@ async function runEvidenceTool(
       recipient: env.AUTHORIZED_RECIPIENT,
       actor_email: props.email,
       action: "RATE_LIMITED",
-      evidence_id: evidenceId || "ALL",
-      version: expectedVersion || "N/A",
+      target: name,
       outcome: "BLOCKED",
       reason: `Daily ceiling (${rate.limit}/day) reached.`,
     });
-    return toolResult({ error: "RATE_LIMIT_EXCEEDED", message: "Daily evidence retrieval limit reached." }, true);
+    return toolResult({ error: "RATE_LIMIT_EXCEEDED", message: "Daily request limit reached." }, true);
   }
 
-  // 4. Load manifest strictly from the single isolated holding folder
-  const manifest = await fetchEvidenceManifest(env);
-  const policyCtx = {
-    allowedOwnerEmail: env.ALLOWED_USER_EMAIL,
-    authorizedRecipient: env.AUTHORIZED_RECIPIENT,
-    nowMs: Date.now(),
-  };
-
-  const validItems = manifest.items.filter((item) => validateEvidenceItem(item, policyCtx).allowed);
-
-  if (action === "list_available") {
-    const filtered =
-      classificationFilter === "ALL"
-        ? validItems
-        : validItems.filter((i) => i.classification === classificationFilter);
-
-    await recordAuditEvent(env, {
-      timestamp_utc: nowIso,
-      consumer_id: env.CONSUMER_ID,
-      recipient: env.AUTHORIZED_RECIPIENT,
-      actor_email: props.email,
-      action: "LIST",
-      evidence_id: "ALL",
-      version: manifest.manifest_version,
-      outcome: "ALLOWED",
-      reason: `Listed ${filtered.length} approved packet(s).`,
-    });
-
-    return toolResult({
-      recipient: env.AUTHORIZED_RECIPIENT,
-      count: filtered.length,
-      available_evidence: filtered.map((i) => ({
-        evidence_id: i.evidence_id,
-        title: i.title,
-        classification: i.classification,
-        approval_status: i.approval_status,
-        version: i.version,
-        authorized_recipient: i.authorized_recipient,
-        expires_at: i.expires_at,
-        limitations: i.limitations,
-      })),
-    });
-  }
-
-  if (!evidenceId) {
-    return toolResult({ error: "MISSING_EVIDENCE_ID", message: "evidence_id is required when action is get_by_id." }, true);
-  }
-
-  const rawMatch = manifest.items.find((i) => i.evidence_id === evidenceId);
-  if (!rawMatch) {
-    await recordAuditEvent(env, {
-      timestamp_utc: nowIso,
-      consumer_id: env.CONSUMER_ID,
-      recipient: env.AUTHORIZED_RECIPIENT,
-      actor_email: props.email,
-      action: "DENIED",
-      evidence_id: evidenceId,
-      version: expectedVersion || "N/A",
-      outcome: "DENIED",
-      reason: "EVIDENCE_NOT_FOUND",
-    });
-    return toolResult({ error: "EVIDENCE_NOT_AVAILABLE", message: "Requested evidence is not approved, has expired, or is unavailable." }, true);
-  }
-
-  const itemCheck = validateEvidenceItem(rawMatch, policyCtx, expectedVersion);
-  if (!itemCheck.allowed) {
-    await recordAuditEvent(env, {
-      timestamp_utc: nowIso,
-      consumer_id: env.CONSUMER_ID,
-      recipient: env.AUTHORIZED_RECIPIENT,
-      actor_email: props.email,
-      action: "DENIED",
-      evidence_id: evidenceId,
-      version: expectedVersion || rawMatch.version || "N/A",
-      outcome: "DENIED",
-      reason: itemCheck.code,
-    });
-    return toolResult({ error: "EVIDENCE_NOT_AVAILABLE", message: "Requested evidence is not approved, version-mismatched, or expired." }, true);
-  }
-
-  // 5. Fetch exact file (enforcing MAX_EVIDENCE_BYTES) & verify SHA-256 checksum before release
-  let mimeType: string;
-  let contentText: string;
   try {
-    const fetched = await fetchEvidencePacketContent(env, rawMatch.file_name);
-    mimeType = fetched.mimeType;
-    contentText = fetched.contentText;
+    if (name === "mimir_search_files") {
+      const query = String(args.query || "").trim();
+      const brand = args.brand ? String(args.brand) : "ALL";
+      const maxResults = typeof args.max_results === "number" ? args.max_results : 15;
+      if (!query) return toolResult({ error: "MISSING_QUERY", message: "query is required." }, true);
+
+      const files = await searchPermittedDrives(env, query, brand, maxResults);
+      await recordAuditEvent(env, {
+        timestamp_utc: nowIso,
+        consumer_id: env.CONSUMER_ID,
+        recipient: env.AUTHORIZED_RECIPIENT,
+        actor_email: props.email,
+        action: "SEARCH",
+        target: `${brand}:${query}`,
+        outcome: "ALLOWED",
+        reason: `Returned ${files.length} file(s).`,
+      });
+      return toolResult({ query, brand, count: files.length, files });
+    }
+
+    if (name === "mimir_read_file") {
+      const fileId = String(args.file_id || "").trim();
+      const chunkIndex = typeof args.chunk_index === "number" ? args.chunk_index : 0;
+      if (!fileId) return toolResult({ error: "MISSING_FILE_ID", message: "file_id is required." }, true);
+
+      const result = await readAuthorizedFile(env, fileId, chunkIndex);
+      await recordAuditEvent(env, {
+        timestamp_utc: nowIso,
+        consumer_id: env.CONSUMER_ID,
+        recipient: env.AUTHORIZED_RECIPIENT,
+        actor_email: props.email,
+        action: "READ",
+        target: `${result.name} (${fileId})`,
+        outcome: "ALLOWED",
+        reason: `Read chunk ${result.chunk_index + 1}/${result.total_chunks} (${result.full_document_bytes} bytes).`,
+      });
+      return toolResult(result);
+    }
+
+    if (name === "mimir_submit_file") {
+      const fileName = String(args.file_name || "").trim();
+      const content = String(args.content || "");
+      const brand = String(args.brand || "ASG").trim();
+      const notes = args.notes ? String(args.notes) : undefined;
+
+      const fnCheck = validateSubmitFileName(fileName);
+      if (!fnCheck.allowed) {
+        await recordAuditEvent(env, {
+          timestamp_utc: nowIso,
+          consumer_id: env.CONSUMER_ID,
+          recipient: env.AUTHORIZED_RECIPIENT,
+          actor_email: props.email,
+          action: "DENIED",
+          target: fileName || "unnamed",
+          outcome: "DENIED",
+          reason: fnCheck.code,
+        });
+        return toolResult({ error: fnCheck.code, message: fnCheck.reason }, true);
+      }
+      if (!content.trim()) {
+        return toolResult({ error: "EMPTY_CONTENT", message: "content cannot be empty." }, true);
+      }
+
+      const created = await submitFileToIntake(env, fileName, content, brand, notes);
+      await recordAuditEvent(env, {
+        timestamp_utc: nowIso,
+        consumer_id: env.CONSUMER_ID,
+        recipient: env.AUTHORIZED_RECIPIENT,
+        actor_email: props.email,
+        action: "SUBMIT",
+        target: `${created.name} (${created.file_id})`,
+        outcome: "ALLOWED",
+        reason: `Submitted ${created.size_bytes} bytes for ${brand} to Mimir Intake.`,
+      });
+      return toolResult({
+        status: "SUBMITTED_TO_MIMIR_INTAKE",
+        ...created,
+        message: "File created in Mimir Staging/Intake folder for automated classification, naming, and filing.",
+      });
+    }
+
+    return toolResult({ error: "UNKNOWN_TOOL", message: `Unknown tool: ${name}` }, true);
   } catch (err) {
-    if (err instanceof EvidenceTooLargeError) {
+    if (err instanceof BoundaryViolationError) {
       await recordAuditEvent(env, {
         timestamp_utc: nowIso,
         consumer_id: env.CONSUMER_ID,
         recipient: env.AUTHORIZED_RECIPIENT,
         actor_email: props.email,
         action: "DENIED",
-        evidence_id: evidenceId,
-        version: rawMatch.version,
+        target: name,
         outcome: "DENIED",
-        reason: `EVIDENCE_TOO_LARGE (${err.byteLength} > ${err.maxBytes} bytes)`,
+        reason: err.code,
       });
-      return toolResult(
-        {
-          error: "EVIDENCE_TOO_LARGE",
-          message: "Requested evidence exceeds the configured maximum size limit; release blocked.",
-        },
-        true
-      );
+      return toolResult({ error: err.code, message: err.message }, true);
+    }
+    if (err instanceof FileTooLargeError) {
+      await recordAuditEvent(env, {
+        timestamp_utc: nowIso,
+        consumer_id: env.CONSUMER_ID,
+        recipient: env.AUTHORIZED_RECIPIENT,
+        actor_email: props.email,
+        action: "DENIED",
+        target: name,
+        outcome: "DENIED",
+        reason: `FILE_TOO_LARGE (${err.byteLength} > ${err.maxBytes})`,
+      });
+      return toolResult({ error: "FILE_TOO_LARGE", message: err.message }, true);
     }
     throw err;
   }
-  const hashOk = await verifyContentSha256(contentText, rawMatch.sha256);
-  if (!hashOk) {
-    await recordAuditEvent(env, {
-      timestamp_utc: nowIso,
-      consumer_id: env.CONSUMER_ID,
-      recipient: env.AUTHORIZED_RECIPIENT,
-      actor_email: props.email,
-      action: "DENIED",
-      evidence_id: evidenceId,
-      version: rawMatch.version,
-      outcome: "DENIED",
-      reason: "SHA256_INTEGRITY_MISMATCH",
-    });
-    return toolResult({ error: "INTEGRITY_CHECK_FAILED", message: "Evidence checksum validation failed; release blocked." }, true);
-  }
-
-  await recordAuditEvent(env, {
-    timestamp_utc: nowIso,
-    consumer_id: env.CONSUMER_ID,
-    recipient: env.AUTHORIZED_RECIPIENT,
-    actor_email: props.email,
-    action: "GET",
-    evidence_id: rawMatch.evidence_id,
-    version: rawMatch.version,
-    outcome: "ALLOWED",
-    reason: `Released ${rawMatch.classification} packet (${rawMatch.version}).`,
-  });
-
-  return toolResult({
-    evidence_id: rawMatch.evidence_id,
-    title: rawMatch.title,
-    classification: rawMatch.classification,
-    source_references: rawMatch.source_references,
-    approval_status: rawMatch.approval_status,
-    version: rawMatch.version,
-    sha256: rawMatch.sha256,
-    authorized_recipient: rawMatch.authorized_recipient,
-    approved_by: rawMatch.approved_by,
-    approved_at: rawMatch.approved_at,
-    expires_at: rawMatch.expires_at,
-    limitations: rawMatch.limitations,
-    content_mime_type: mimeType,
-    content_text: contentText,
-  });
 }
 
 const mcpApiHandler = {
@@ -334,32 +303,26 @@ const mcpApiHandler = {
     const method = body.method || "";
     const props = ctx.props || { email: "", hostedDomain: "" };
 
-    if (method === "notifications/initialized") {
-      return new Response(null, { status: 202 });
-    }
-    if (method === "ping") {
-      return jsonRpc(id, {});
-    }
+    if (method === "notifications/initialized") return new Response(null, { status: 202 });
+    if (method === "ping") return jsonRpc(id, {});
     if (method === "initialize") {
       return jsonRpc(id, {
         protocolVersion: "2025-03-26",
         capabilities: { tools: {} },
         serverInfo: {
-          name: "Mimir Snowflake — ASG-A02 Evidence Server",
-          version: "1.0.0",
+          name: "Mimir Snowflake — ASG-A02 Direct Operational MCP",
+          version: "2.0.0",
         },
       });
     }
     if (method === "tools/list") {
-      return jsonRpc(id, { tools: [TOOL_DEFINITION] });
+      return jsonRpc(id, { tools: TOOLS });
     }
     if (method === "tools/call") {
       const params = body.params || {};
-      if (params.name !== "mimir_get_approved_evidence") {
-        return jsonRpcError(id, -32602, "Unknown tool");
-      }
+      const toolName = String(params.name || "");
       const args = (params.arguments || {}) as Record<string, unknown>;
-      const result = await runEvidenceTool(args, env, props);
+      const result = await runTool(toolName, args, env, props);
       return jsonRpc(id, result);
     }
 

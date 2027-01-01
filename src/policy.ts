@@ -1,54 +1,28 @@
-import type { EvidenceManifestItem } from "./types";
-
-export const ALLOWED_CLASSIFICATIONS = new Set(["Public", "Internal", "Confidential"]);
-export const SAFE_FILENAME_REGEX = /^[A-Za-z0-9._-]{3,140}$/;
-export const EVIDENCE_ID_REGEX = /^EVD-\d{4}-\d{4}$/;
-export const VERSION_REGEX = /^v\d+\.\d+$/;
 export const EMERGENCY_KILL_KEY = "EMERGENCY_REVOKED";
-export const DEFAULT_MAX_EVIDENCE_BYTES = 1048576; // 1 MB default
+export const DEFAULT_MAX_READ_BYTES = 26214400; // 25 MB
+export const DEFAULT_MAX_SUBMIT_BYTES = 5242880; // 5 MB
+export const DEFAULT_CHUNK_CHARS = 16000; // ~16 KB per MCP response
+export const SAFE_SUBMIT_FILENAME_REGEX = /^[A-Za-z0-9._ -]{3,140}\.(md|txt|csv|json)$/i;
 
-/**
- * Resolves the configured MAX_EVIDENCE_BYTES limit, falling back to 1 MB (1048576 bytes).
- */
-export function resolveMaxEvidenceBytes(raw?: string): number {
-  if (!raw) return DEFAULT_MAX_EVIDENCE_BYTES;
-  const parsed = Number.parseInt(raw.trim(), 10);
-  if (!Number.isFinite(parsed) || parsed <= 0) {
-    return DEFAULT_MAX_EVIDENCE_BYTES;
-  }
-  return parsed;
-}
+export const DRIVE_LABELS: Record<string, string> = {
+  "0ABuDauAt2lVoUk9PVA": "ABT — A or B Tees",
+  "0AElLBVzoe-Y6Uk9PVA": "LFG — Last Frontier Gear",
+  "0AJcE5Nf9LfpjUk9PVA": "ASD — Alpine Shift Digital",
+  "0AKhNaKy4859CUk9PVA": "BB — BearBirth",
+  "0AN_YtTW8AvS_Uk9PVA": "ASG — Knowledge Base & SOPs",
+  "0AMxT46YkWXenUk9PVA": "ASG — Technology & Systems",
+  "0AJ0QkiXyIsboUk9PVA": "ASG — AI & Automation Management",
+};
 
-/**
- * Validates that an evidence packet's UTF-8 byte length does not exceed the configured ceiling.
- */
-export function validateEvidenceSize(byteLength: number, maxBytes: number): ValidationResult {
-  if (!Number.isFinite(byteLength) || byteLength < 0) {
-    return {
-      allowed: false,
-      code: "INVALID_SIZE",
-      reason: "Invalid evidence byte length.",
-    };
-  }
-  if (byteLength > maxBytes) {
-    return {
-      allowed: false,
-      code: "EVIDENCE_TOO_LARGE",
-      reason: `Evidence size (${byteLength} bytes) exceeds configured limit (${maxBytes} bytes).`,
-    };
-  }
-  return {
-    allowed: true,
-    code: "OK",
-    reason: "Evidence size within configured limit.",
-  };
-}
-
-export interface PolicyContext {
-  allowedOwnerEmail: string;
-  authorizedRecipient: string;
-  nowMs: number;
-}
+export const BRAND_TO_DRIVE_ID: Record<string, string> = {
+  ABT: "0ABuDauAt2lVoUk9PVA",
+  LFG: "0AElLBVzoe-Y6Uk9PVA",
+  ASD: "0AJcE5Nf9LfpjUk9PVA",
+  BB: "0AKhNaKy4859CUk9PVA",
+  KB: "0AN_YtTW8AvS_Uk9PVA",
+  TECH: "0AMxT46YkWXenUk9PVA",
+  AI: "0AJ0QkiXyIsboUk9PVA",
+};
 
 export interface ValidationResult {
   allowed: boolean;
@@ -56,9 +30,21 @@ export interface ValidationResult {
   reason: string;
 }
 
-/**
- * Validates that the authenticated OAuth identity matches the single executive owner.
- */
+export function parseIdSet(raw?: string): Set<string> {
+  return new Set(
+    (raw || "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean)
+  );
+}
+
+export function resolvePositiveInt(raw: string | undefined, fallback: number): number {
+  if (!raw) return fallback;
+  const parsed = Number.parseInt(raw.trim(), 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
 export function validateActorIdentity(
   actorEmail: string,
   allowedOwnerEmail: string
@@ -74,76 +60,108 @@ export function validateActorIdentity(
 }
 
 /**
- * Enforces all Charter v3.1 (APR-017) & Evidence-Only governance invariants on a manifest item.
- * Never reveals sensitive details in denial messages.
+ * Enforces hard Drive and subfolder boundaries (default-deny).
+ * Blocks all 4 Executive Vaults, any excluded subfolder (e.g., ASD 90 — Restricted Client Records),
+ * and any Drive ID not explicitly listed in PERMITTED_DRIVE_IDS.
  */
-export function validateEvidenceItem(
-  item: EvidenceManifestItem,
-  ctx: PolicyContext,
-  expectedVersion?: string
+export function validateDriveBoundary(
+  driveId: string | undefined,
+  parentIds: string[] | undefined,
+  permittedDriveIds: Set<string>,
+  excludedDriveIds: Set<string>,
+  excludedFolderIds: Set<string>
 ): ValidationResult {
-  if (!EVIDENCE_ID_REGEX.test(item.evidence_id || "")) {
-    return { allowed: false, code: "INVALID_EVIDENCE_ID", reason: "Malformed evidence_id." };
-  }
-  if (!SAFE_FILENAME_REGEX.test(item.file_name || "") || item.file_name.includes("..")) {
-    return { allowed: false, code: "UNSAFE_FILENAME", reason: "Unsafe or traversal filename rejected." };
-  }
-  if (!ALLOWED_CLASSIFICATIONS.has(item.classification)) {
+  if (!driveId) {
     return {
       allowed: false,
-      code: "CLASSIFICATION_BLOCKED",
-      reason: "Classification exceeds permitted ceiling (Public, Internal, Confidential only).",
+      code: "DRIVE_NOT_PERMITTED",
+      reason: "File does not belong to an authorized Shared Drive.",
     };
   }
-  if (item.approval_status !== "APPROVED_FOR_RELEASE") {
+  if (excludedDriveIds.has(driveId)) {
     return {
       allowed: false,
-      code: "NOT_APPROVED",
-      reason: "Evidence is not in APPROVED_FOR_RELEASE state.",
+      code: "EXECUTIVE_VAULT_BLOCKED",
+      reason: "Access to Restricted Executive Vaults is prohibited.",
     };
   }
-  if (!item.approved_by || item.approved_by.toLowerCase() !== ctx.allowedOwnerEmail.toLowerCase()) {
+  if (!permittedDriveIds.has(driveId)) {
     return {
       allowed: false,
-      code: "INVALID_APPROVER",
-      reason: "Evidence lacks executive owner approval.",
+      code: "DRIVE_NOT_PERMITTED",
+      reason: "Shared Drive is outside the seven permitted operational drives.",
     };
   }
-  if (item.authorized_recipient !== ctx.authorizedRecipient) {
-    return {
-      allowed: false,
-      code: "RECIPIENT_MISMATCH",
-      reason: "Evidence is not authorized for this recipient.",
-    };
+  for (const pid of parentIds || []) {
+    if (excludedFolderIds.has(pid)) {
+      return {
+        allowed: false,
+        code: "RESTRICTED_SUBFOLDER_BLOCKED",
+        reason: "Folder is explicitly excluded from agent access.",
+      };
+    }
   }
-  if (!VERSION_REGEX.test(item.version || "")) {
-    return { allowed: false, code: "INVALID_VERSION", reason: "Malformed version string." };
-  }
-  if (expectedVersion && item.version !== expectedVersion) {
-    return {
-      allowed: false,
-      code: "VERSION_MISMATCH",
-      reason: "Requested evidence version does not match approved manifest version.",
-    };
-  }
-  const expiresMs = Date.parse(item.expires_at || "");
-  if (Number.isNaN(expiresMs) || expiresMs <= ctx.nowMs) {
-    return { allowed: false, code: "EXPIRED", reason: "Evidence packet has expired." };
-  }
-  if (!item.sha256 || !/^[a-f0-9]{64}$/i.test(item.sha256)) {
-    return { allowed: false, code: "MISSING_HASH", reason: "Evidence lacks valid SHA-256 checksum." };
-  }
-  return { allowed: true, code: "OK", reason: "Evidence passed all governance checks." };
+  return { allowed: true, code: "OK", reason: "Drive boundary verified." };
 }
 
-/**
- * Computes hex SHA-256 of UTF-8 text via standard Web Crypto API and compares to manifest checksum.
- */
-export async function verifyContentSha256(contentText: string, expectedHex: string): Promise<boolean> {
-  const bytes = new TextEncoder().encode(contentText);
-  const digest = await crypto.subtle.digest("SHA-256", bytes);
-  const actualHex = Array.from(new Uint8Array(digest))
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
-  return actualHex.toLowerCase() === expectedHex.toLowerCase();
+export function validateSubmitFileName(fileName: string): ValidationResult {
+  const trimmed = (fileName || "").trim();
+  if (!trimmed || trimmed.includes("..") || trimmed.includes("/") || trimmed.includes("\\")) {
+    return {
+      allowed: false,
+      code: "UNSAFE_FILENAME",
+      reason: "Path traversal or directory separators are not allowed.",
+    };
+  }
+  if (!SAFE_SUBMIT_FILENAME_REGEX.test(trimmed)) {
+    return {
+      allowed: false,
+      code: "INVALID_FILENAME",
+      reason: "Filename must be 3-140 safe characters ending in .md, .txt, .csv, or .json.",
+    };
+  }
+  return { allowed: true, code: "OK", reason: "Filename valid." };
+}
+
+export function validateByteLimit(byteLength: number, maxBytes: number): ValidationResult {
+  if (!Number.isFinite(byteLength) || byteLength < 0) {
+    return { allowed: false, code: "INVALID_SIZE", reason: "Invalid byte length." };
+  }
+  if (byteLength > maxBytes) {
+    return {
+      allowed: false,
+      code: "FILE_TOO_LARGE",
+      reason: `File size (${byteLength} bytes) exceeds limit (${maxBytes} bytes).`,
+    };
+  }
+  return { allowed: true, code: "OK", reason: "Within byte limit." };
+}
+
+export function sliceDeterministicChunk(
+  fullText: string,
+  chunkIndex: number,
+  chunkChars: number
+): {
+  contentText: string;
+  chunkIndex: number;
+  totalChunks: number;
+  hasMore: boolean;
+  nextChunkIndex: number | null;
+  isCompleteDocument: boolean;
+} {
+  const safeChunkSize = Math.max(1000, chunkChars);
+  const totalChunks = Math.max(1, Math.ceil(fullText.length / safeChunkSize));
+  const idx = Math.max(0, Math.min(chunkIndex, totalChunks - 1));
+  const start = idx * safeChunkSize;
+  const end = Math.min(fullText.length, start + safeChunkSize);
+  const hasMore = idx + 1 < totalChunks;
+
+  return {
+    contentText: fullText.slice(start, end),
+    chunkIndex: idx,
+    totalChunks,
+    hasMore,
+    nextChunkIndex: hasMore ? idx + 1 : null,
+    isCompleteDocument: totalChunks === 1,
+  };
 }

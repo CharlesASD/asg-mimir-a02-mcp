@@ -1,18 +1,39 @@
-import { resolveMaxEvidenceBytes, validateEvidenceSize } from "./policy";
-import type { Env, EvidenceManifest } from "./types";
+import {
+  BRAND_TO_DRIVE_ID,
+  DEFAULT_CHUNK_CHARS,
+  DEFAULT_MAX_READ_BYTES,
+  DEFAULT_MAX_SUBMIT_BYTES,
+  DRIVE_LABELS,
+  parseIdSet,
+  resolvePositiveInt,
+  sliceDeterministicChunk,
+  validateByteLimit,
+  validateDriveBoundary,
+} from "./policy";
+import type { DriveFileSummary, Env, ReadChunkResult } from "./types";
 
-const MANIFEST_FILENAME = "A02_Evidence_Manifest.json";
 const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
 const DRIVE_API_BASE = "https://www.googleapis.com/drive/v3/files";
-const READONLY_SCOPE = "https://www.googleapis.com/auth/drive.readonly";
+const DRIVE_UPLOAD_BASE = "https://www.googleapis.com/upload/drive/v3/files";
+// Scope allows reading Viewer-only Shared Drives and creating new files in the Contributor Intake folder.
+// Google Drive's own role permissions physically prevent edits/deletes on all 7 Operational Drives.
+const DRIVE_SCOPE = "https://www.googleapis.com/auth/drive";
 
-export class EvidenceTooLargeError extends Error {
+export class BoundaryViolationError extends Error {
+  readonly code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = "BoundaryViolationError";
+    this.code = code;
+  }
+}
+
+export class FileTooLargeError extends Error {
   readonly byteLength: number;
   readonly maxBytes: number;
-
   constructor(byteLength: number, maxBytes: number) {
-    super(`Evidence size (${byteLength} bytes) exceeds configured limit (${maxBytes} bytes).`);
-    this.name = "EvidenceTooLargeError";
+    super(`File size (${byteLength} bytes) exceeds configured limit (${maxBytes} bytes).`);
+    this.name = "FileTooLargeError";
     this.byteLength = byteLength;
     this.maxBytes = maxBytes;
   }
@@ -37,17 +58,13 @@ function pemToArrayBuffer(pem: string): ArrayBuffer {
   return bytes.buffer;
 }
 
-/**
- * Mints a short-lived Google OAuth 2.0 access token (drive.readonly) for the isolated
- * read-only Service Account using Web Crypto RS256 (zero external libraries required).
- */
 async function getServiceAccountAccessToken(env: Env): Promise<string> {
   const nowSec = Math.floor(Date.now() / 1000);
   const header = base64UrlEncode(JSON.stringify({ alg: "RS256", typ: "JWT" }));
   const claim = base64UrlEncode(
     JSON.stringify({
       iss: env.GCP_SA_CLIENT_EMAIL,
-      scope: READONLY_SCOPE,
+      scope: DRIVE_SCOPE,
       aud: GOOGLE_TOKEN_URL,
       iat: nowSec,
       exp: nowSec + 3600,
@@ -76,86 +93,256 @@ async function getServiceAccountAccessToken(env: Env): Promise<string> {
       assertion,
     }),
   });
-  if (!resp.ok) {
-    throw new Error(`Service account token exchange failed (${resp.status}).`);
-  }
+  if (!resp.ok) throw new Error(`Service account token exchange failed (${resp.status}).`);
   const data = (await resp.json()) as { access_token?: string };
   if (!data.access_token) throw new Error("Missing access_token in Google OAuth response.");
   return data.access_token;
 }
 
 /**
- * Looks up a single exact filename strictly inside env.EVIDENCE_HOLDING_FOLDER_ID.
- * Never queries outside the holding folder and never requests webViewLink.
+ * Searches strictly inside the 7 permitted Operational & Brand Shared Drives.
+ * Excludes trashed items, folders, and any files inside EXCLUDED_FOLDER_IDS.
  */
-async function findSingleHoldingFileId(
-  token: string,
-  holdingFolderId: string,
-  exactFileName: string
-): Promise<{ id: string; mimeType: string; sizeBytes?: number }> {
-  const escaped = exactFileName.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
-  const q = `'${holdingFolderId}' in parents and name = '${escaped}' and trashed = false`;
-  const url = `${DRIVE_API_BASE}?q=${encodeURIComponent(q)}&fields=files(id,name,mimeType,size)&pageSize=2&supportsAllDrives=true&includeItemsFromAllDrives=true`;
-
-  const resp = await fetch(url, {
-    headers: { Authorization: `Bearer ${token}` },
-  });
-  if (!resp.ok) throw new Error(`Drive lookup failed (${resp.status}).`);
-  const data = (await resp.json()) as {
-    files?: Array<{ id: string; name: string; mimeType: string; size?: string }>;
-  };
-  const files = data.files || [];
-  if (files.length !== 1) {
-    throw new Error("Expected exactly one matching file in evidence holding folder.");
-  }
-  const parsedSize = files[0].size !== undefined ? Number.parseInt(files[0].size, 10) : undefined;
-  return {
-    id: files[0].id,
-    mimeType: files[0].mimeType,
-    sizeBytes: parsedSize !== undefined && Number.isFinite(parsedSize) ? parsedSize : undefined,
-  };
-}
-
-async function downloadHoldingFileText(token: string, fileId: string): Promise<string> {
-  const url = `${DRIVE_API_BASE}/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`;
-  const resp = await fetch(url, {
-    headers: { Authorization: `Bearer ${token}` },
-  });
-  if (!resp.ok) throw new Error(`Drive media download failed (${resp.status}).`);
-  return await resp.text();
-}
-
-export async function fetchEvidenceManifest(env: Env): Promise<EvidenceManifest> {
-  const token = await getServiceAccountAccessToken(env);
-  const file = await findSingleHoldingFileId(token, env.EVIDENCE_HOLDING_FOLDER_ID, MANIFEST_FILENAME);
-  const raw = await downloadHoldingFileText(token, file.id);
-  const parsed = JSON.parse(raw) as EvidenceManifest;
-  if (!parsed || !Array.isArray(parsed.items)) {
-    throw new Error("Invalid A02_Evidence_Manifest.json structure.");
-  }
-  return parsed;
-}
-
-export async function fetchEvidencePacketContent(
+export async function searchPermittedDrives(
   env: Env,
-  exactFileName: string
-): Promise<{ mimeType: string; contentText: string }> {
-  const maxBytes = resolveMaxEvidenceBytes(env.MAX_EVIDENCE_BYTES);
+  query: string,
+  brand?: string,
+  maxResults = 15
+): Promise<DriveFileSummary[]> {
+  const permitted = parseIdSet(env.PERMITTED_DRIVE_IDS);
+  const excludedDrives = parseIdSet(env.EXCLUDED_DRIVE_IDS);
+  const excludedFolders = parseIdSet(env.EXCLUDED_FOLDER_IDS);
+
+  let targetDrives = [...permitted].filter((id) => !excludedDrives.has(id));
+  if (brand && brand.toUpperCase() !== "ALL") {
+    const mapped = BRAND_TO_DRIVE_ID[brand.toUpperCase()];
+    if (!mapped || !permitted.has(mapped)) {
+      throw new BoundaryViolationError("INVALID_BRAND", `Brand '${brand}' is not a permitted operational drive.`);
+    }
+    targetDrives = [mapped];
+  }
+
   const token = await getServiceAccountAccessToken(env);
-  const file = await findSingleHoldingFileId(token, env.EVIDENCE_HOLDING_FOLDER_ID, exactFileName);
+  const escaped = query.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+  const q = `(name contains '${escaped}' or fullText contains '${escaped}') and trashed = false and mimeType != 'application/vnd.google-apps.folder'`;
+  const perDriveLimit = Math.min(20, Math.max(5, Math.ceil(maxResults / targetDrives.length) + 3));
 
-  // Pre-download guard using Drive metadata size
-  if (file.sizeBytes !== undefined && !validateEvidenceSize(file.sizeBytes, maxBytes).allowed) {
-    throw new EvidenceTooLargeError(file.sizeBytes, maxBytes);
+  const results: DriveFileSummary[] = [];
+  await Promise.all(
+    targetDrives.map(async (driveId) => {
+      const url = `${DRIVE_API_BASE}?corpora=drive&driveId=${encodeURIComponent(driveId)}&q=${encodeURIComponent(q)}&fields=files(id,name,mimeType,driveId,parents,modifiedTime,size)&pageSize=${perDriveLimit}&orderBy=modifiedTime desc&supportsAllDrives=true&includeItemsFromAllDrives=true`;
+      const resp = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+      if (!resp.ok) return;
+      const data = (await resp.json()) as {
+        files?: Array<{
+          id: string;
+          name: string;
+          mimeType: string;
+          driveId?: string;
+          parents?: string[];
+          modifiedTime?: string;
+          size?: string;
+        }>;
+      };
+      for (const f of data.files || []) {
+        const check = validateDriveBoundary(
+          f.driveId || driveId,
+          f.parents,
+          permitted,
+          excludedDrives,
+          excludedFolders
+        );
+        if (!check.allowed) continue;
+        const parsedSize = f.size !== undefined ? Number.parseInt(f.size, 10) : undefined;
+        results.push({
+          file_id: f.id,
+          name: f.name,
+          mime_type: f.mimeType,
+          drive_id: f.driveId || driveId,
+          drive_label: DRIVE_LABELS[f.driveId || driveId] || (f.driveId || driveId),
+          modified_time: f.modifiedTime || "",
+          size_bytes: parsedSize !== undefined && Number.isFinite(parsedSize) ? parsedSize : undefined,
+        });
+      }
+    })
+  );
+
+  results.sort((a, b) => b.modified_time.localeCompare(a.modified_time));
+  return results.slice(0, Math.min(30, Math.max(1, maxResults)));
+}
+
+/**
+ * Reads an authorized file by Drive file_id with hard boundary enforcement,
+ * automatic Google Docs/Sheets text export, byte-limit protection, and deterministic chunking.
+ */
+export async function readAuthorizedFile(
+  env: Env,
+  fileId: string,
+  chunkIndex = 0
+): Promise<ReadChunkResult> {
+  const permitted = parseIdSet(env.PERMITTED_DRIVE_IDS);
+  const excludedDrives = parseIdSet(env.EXCLUDED_DRIVE_IDS);
+  const excludedFolders = parseIdSet(env.EXCLUDED_FOLDER_IDS);
+  const maxBytes = resolvePositiveInt(env.MAX_READ_BYTES, DEFAULT_MAX_READ_BYTES);
+  const chunkChars = resolvePositiveInt(env.DEFAULT_CHUNK_CHARS, DEFAULT_CHUNK_CHARS);
+
+  const token = await getServiceAccountAccessToken(env);
+  const metaUrl = `${DRIVE_API_BASE}/${encodeURIComponent(fileId)}?fields=id,name,mimeType,driveId,parents,modifiedTime,size,trashed&supportsAllDrives=true`;
+  const metaResp = await fetch(metaUrl, { headers: { Authorization: `Bearer ${token}` } });
+  if (!metaResp.ok) throw new Error(`Drive metadata lookup failed (${metaResp.status}).`);
+  const meta = (await metaResp.json()) as {
+    id: string;
+    name: string;
+    mimeType: string;
+    driveId?: string;
+    parents?: string[];
+    modifiedTime?: string;
+    size?: string;
+    trashed?: boolean;
+  };
+
+  if (meta.trashed) {
+    throw new BoundaryViolationError("FILE_TRASHED", "Requested file is in Trash.");
   }
 
-  const contentText = await downloadHoldingFileText(token, file.id);
-
-  // Post-download guard using exact UTF-8 byte length
-  const actualBytes = new TextEncoder().encode(contentText).byteLength;
-  if (!validateEvidenceSize(actualBytes, maxBytes).allowed) {
-    throw new EvidenceTooLargeError(actualBytes, maxBytes);
+  const boundary = validateDriveBoundary(
+    meta.driveId,
+    meta.parents,
+    permitted,
+    excludedDrives,
+    excludedFolders
+  );
+  if (!boundary.allowed) {
+    throw new BoundaryViolationError(boundary.code, boundary.reason);
   }
 
-  return { mimeType: file.mimeType, contentText };
+  if (meta.size !== undefined) {
+    const metaBytes = Number.parseInt(meta.size, 10);
+    if (Number.isFinite(metaBytes) && !validateByteLimit(metaBytes, maxBytes).allowed) {
+      throw new FileTooLargeError(metaBytes, maxBytes);
+    }
+  }
+
+  // Auto-export native Google Workspace files; download raw text/Markdown/CSV/JSON via alt=media
+  let downloadUrl: string;
+  let exportedAs: string | undefined;
+  if (meta.mimeType === "application/vnd.google-apps.document") {
+    exportedAs = "text/plain";
+    downloadUrl = `${DRIVE_API_BASE}/${encodeURIComponent(fileId)}/export?mimeType=text/plain&supportsAllDrives=true`;
+  } else if (meta.mimeType === "application/vnd.google-apps.spreadsheet") {
+    exportedAs = "text/csv";
+    downloadUrl = `${DRIVE_API_BASE}/${encodeURIComponent(fileId)}/export?mimeType=text/csv&supportsAllDrives=true`;
+  } else if (meta.mimeType === "application/vnd.google-apps.presentation") {
+    exportedAs = "text/plain";
+    downloadUrl = `${DRIVE_API_BASE}/${encodeURIComponent(fileId)}/export?mimeType=text/plain&supportsAllDrives=true`;
+  } else {
+    downloadUrl = `${DRIVE_API_BASE}/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`;
+  }
+
+  const contentResp = await fetch(downloadUrl, { headers: { Authorization: `Bearer ${token}` } });
+  if (!contentResp.ok) throw new Error(`Drive file read failed (${contentResp.status}).`);
+  const buf = await contentResp.arrayBuffer();
+  if (!validateByteLimit(buf.byteLength, maxBytes).allowed) {
+    throw new FileTooLargeError(buf.byteLength, maxBytes);
+  }
+
+  const fullText = new TextDecoder("utf-8").decode(buf);
+  const sliced = sliceDeterministicChunk(fullText, chunkIndex, chunkChars);
+
+  return {
+    file_id: meta.id,
+    name: meta.name,
+    mime_type: meta.mimeType,
+    ...(exportedAs ? { exported_as: exportedAs } : {}),
+    drive_id: meta.driveId || "",
+    drive_label: DRIVE_LABELS[meta.driveId || ""] || (meta.driveId || ""),
+    modified_time: meta.modifiedTime || "",
+    full_document_bytes: buf.byteLength,
+    chunk_index: sliced.chunkIndex,
+    total_chunks: sliced.totalChunks,
+    has_more: sliced.hasMore,
+    next_chunk_index: sliced.nextChunkIndex,
+    is_complete_document: sliced.isCompleteDocument,
+    truncated: false,
+    content_text: sliced.contentText,
+  };
+}
+
+/**
+ * Create-only upload strictly into env.INTAKE_FOLDER_ID.
+ * Never overwrites, modifies, or deletes existing files.
+ */
+export async function submitFileToIntake(
+  env: Env,
+  fileName: string,
+  content: string,
+  brand: string,
+  notes?: string
+): Promise<{ file_id: string; name: string; folder_id: string; size_bytes: number }> {
+  const maxSubmitBytes = resolvePositiveInt(env.MAX_SUBMIT_BYTES, DEFAULT_MAX_SUBMIT_BYTES);
+  const submittedAt = new Date().toISOString();
+  const header = [
+    "---",
+    `submitted_by: ${env.AUTHORIZED_RECIPIENT} (via ${env.ALLOWED_USER_EMAIL})`,
+    `submitted_at_utc: ${submittedAt}`,
+    `target_brand: ${brand.toUpperCase()}`,
+    ...(notes ? [`intake_notes: ${notes.replace(/\r?\n/g, " ")}`] : []),
+    "---",
+    "",
+  ].join("\n");
+
+  const finalBody = fileName.toLowerCase().endsWith(".json") || fileName.toLowerCase().endsWith(".csv")
+    ? content
+    : `${header}${content}`;
+
+  const bodyBytes = new TextEncoder().encode(finalBody).byteLength;
+  if (!validateByteLimit(bodyBytes, maxSubmitBytes).allowed) {
+    throw new FileTooLargeError(bodyBytes, maxSubmitBytes);
+  }
+
+  const token = await getServiceAccountAccessToken(env);
+  const boundary = `mimir_intake_${crypto.randomUUID().replace(/-/g, "")}`;
+  const mimeType = fileName.toLowerCase().endsWith(".json")
+    ? "application/json"
+    : fileName.toLowerCase().endsWith(".csv")
+      ? "text/csv"
+      : fileName.toLowerCase().endsWith(".md")
+        ? "text/markdown"
+        : "text/plain";
+
+  const metadata = JSON.stringify({
+    name: fileName,
+    parents: [env.INTAKE_FOLDER_ID],
+    mimeType,
+    description: `Submitted by ${env.AUTHORIZED_RECIPIENT} for Mimir classification & filing (Brand: ${brand.toUpperCase()}). ${notes || ""}`.trim(),
+  });
+
+  const multipartBody = [
+    `--${boundary}`,
+    "Content-Type: application/json; charset=UTF-8",
+    "",
+    metadata,
+    `--${boundary}`,
+    `Content-Type: ${mimeType}; charset=UTF-8`,
+    "",
+    finalBody,
+    `--${boundary}--`,
+  ].join("\r\n");
+
+  const resp = await fetch(`${DRIVE_UPLOAD_BASE}?uploadType=multipart&supportsAllDrives=true&fields=id,name`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": `multipart/related; boundary=${boundary}`,
+    },
+    body: multipartBody,
+  });
+  if (!resp.ok) throw new Error(`Intake file upload failed (${resp.status}).`);
+  const created = (await resp.json()) as { id: string; name: string };
+  return {
+    file_id: created.id,
+    name: created.name,
+    folder_id: env.INTAKE_FOLDER_ID,
+    size_bytes: bodyBytes,
+  };
 }
